@@ -8,9 +8,9 @@ PROMPT_ID=llama-v6.1
 FORMAT=json
 SEED=42
 
-DATASET=pretrain_wiki
-MANAGER=${DATASET}-train-wiki6.1M
-SUBSET=ids/${MANAGER}-ids
+DATASET=enwiki
+MANAGER=${DATASET}-train-pilot1k
+SUBSET=ids/enwiki-pilot1k-ids
 
 CONFIG_FILE=llama/default
     
@@ -27,4 +27,4 @@ python -m lmlm.annotate.annotate \
     --seed ${SEED} \
     --save-every 500 \
     --save-dir ${SAVE_DIR} \
-    # --subset ${SUBSET}
+    --subset ${SUBSET}

@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Annotator viewer</title>
+<style>
+  :root { --match: #d8f3dc; --extra: #ffe5d0; --missed: #ffd6d6; --mark: #fff3a3; --line: #ddd; }
+  [hidden] { display: none !important; }  /* #docs sets display: grid, which beats the hidden attribute */
+  body { font: 14px/1.45 system-ui, sans-serif; margin: 0; color: #222; }
+  nav { display: flex; gap: 4px; padding: 8px 12px; border-bottom: 1px solid var(--line); background: #f7f7f7; }
+  nav button { border: 1px solid var(--line); background: #fff; padding: 4px 12px; cursor: pointer; }
+  nav button.on { background: #222; color: #fff; }
+  main { padding: 12px; }
+  table { border-collapse: collapse; }
+  th, td { border-bottom: 1px solid var(--line); padding: 4px 8px; text-align: right; }
+  th:first-child, td:first-child { text-align: left; white-space: nowrap; }
+  th { cursor: pointer; user-select: none; position: sticky; top: 0; background: #fff; }
+  .muted { color: #777; font-size: 12px; }
+  #docs { display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 12px; align-items: start; }
+  #side { position: sticky; top: 8px; }
+  #list { max-height: calc(100vh - 220px); overflow-y: auto; }
+  #results { overflow: auto; max-height: calc(100vh - 110px); }
+  #side input, #side select { width: 100%; box-sizing: border-box; margin-bottom: 6px; }
+  #list div { padding: 3px 4px; cursor: pointer; border-bottom: 1px solid #eee; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  #list div:hover, #list div.on { background: #eef; }
+  #text { white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--line); padding: 10px; max-height: 45vh; overflow: auto; }
+  mark { background: var(--mark); border-radius: 2px; }
+  mark.match { background: var(--match); } mark.extra { background: var(--extra); }
+  mark.flash { outline: 2px solid #d00; }
+  #cols { display: flex; flex-wrap: nowrap; align-items: flex-start; gap: 10px; margin-top: 10px; overflow-x: auto; overflow-y: hidden; padding-bottom: 6px; }
+  .col { flex: 0 0 360px; max-height: calc(100vh - 200px); overflow-y: auto; border: 1px solid var(--line); background: #fff; }
+  .col.ref { position: sticky; left: 0; z-index: 2; box-shadow: 3px 0 6px -3px rgba(0,0,0,.25); }
+  .col.ref h3 { z-index: 3; }
+  .col h3 { margin: 0; padding: 6px 8px; font-size: 13px; background: #f3f3f3; position: sticky; top: 0; z-index: 1; }
+  .row { overflow-wrap: anywhere; padding: 3px 8px; border-top: 1px solid #eee; font-size: 13px; display: grid; grid-template-columns: 1fr auto; gap: 6px; }
+  .row.match { background: var(--match); } .row.extra { background: var(--extra); } .row.missed { background: var(--missed); }
+  .row .v { font-weight: 600; } .row .np { color: #a00; font-size: 11px; }
+  .row button { border: 1px solid #bbb; background: #fff; cursor: pointer; padding: 0 5px; }
+  .row button.on { background: #222; color: #fff; }
+  #pick label { margin-right: 10px; white-space: nowrap; }
+  .ed { padding: 4px 8px; border-top: 1px solid #eee; background: #f4f8ff; font-size: 13px; }
+  .ed label { display: block; color: #555; font-size: 11px; }
+  .ed input { width: 100%; box-sizing: border-box; margin: 1px 0 4px; font: inherit; }
+  .ed .np { display: block; margin-top: 4px; }
+  .add { margin: 6px 8px; }
+  h3 .revert { margin-left: 6px; font-size: 11px; }
+</style>
+</head>
+<body>
+<nav><button id="t-results" class="on">Results</button><button id="t-docs">Documents</button></nav>
+<main>
+<section id="results"></section>
+<section id="docs" hidden>
+  <div id="side">
+    <select id="f-source"><option value="">all sources</option></select>
+    <select id="f-set"><option value="">all sets</option></select>
+    <input id="f-q" placeholder="id, title or text (Enter)">
+    <button id="random" disabled title="Pick a source first">Random document of this source</button>
+    <div id="list"></div>
+    <button id="more">More</button>
+  </div>
+  <div id="doc"><p class="muted">Pick a document.</p></div>
+</section>
+</main>
+<script>
+const $ = s => document.querySelector(s), esc = s => s.replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"})[c]);
+const get = async (url) => { const r = await fetch(url); if (!r.ok) throw new Error(await r.text()); return r.json(); };
+const pct = x => (100 * x).toFixed(0) + "%";
+let ranks = {}, shown = null, lastRef = null, state = {offset: 0, doc: null, ref: "", hl: "", edit: null};
+// state.edit: the gold row being edited, {s: source, r: row index or -1 for a new row, vals: [entity, relationship, value, quote]}
+
+// ---------------------------------------------------------------- tabs
+for (const t of ["results", "docs"]) $("#t-" + t).onclick = () => {
+  for (const u of ["results", "docs"]) { $("#" + u).hidden = u !== t; $("#t-" + u).classList.toggle("on", u === t); }
+};
+
+// ---------------------------------------------------------------- results
+const COLS = [["Model", r => r.model], ["Long P", r => r.long[0]], ["Long R", r => r.long[1]], ["Long F1", r => r.long[2]],
+  ["Short P", r => r.short[0]], ["Short R", r => r.short[1]], ["Short F1", r => r.short[2]], ["Placeable", r => r.placed],
+  ["Value not verbatim", r => r.not_verbatim], ["Long chunks with a lookup in the last quarter", r => r.tail],
+  ["Cut off", r => r.cut], ["Days for corpus", r => r.days]];
+let res, sortBy = -1, asc = false;
+function drawResults() {
+  const rows = res.rows.slice();
+  if (sortBy >= 0) rows.sort((a, b) => { const x = COLS[sortBy][1](a), y = COLS[sortBy][1](b); return (x > y ? 1 : x < y ? -1 : 0) * (asc ? 1 : -1); });
+  const fmt = (i, v) => i === 0 ? esc(v) : i === 10 ? v : i === 11 ? v.toFixed(1) : pct(v);
+  const s = res.shipped;
+  $("#results").innerHTML = `<p class="muted">Ranked by the mean of long F1 and short F1 (click a header to sort). P/R/F1 are means over documents.
+    Short = 75 GPT-4o-annotated documents; long = 12 pilot chunks annotated by Claude: one opinion, only large differences count.
+    Scores are before fine-tuning; days are for the untuned model.</p>
+    <table><tr>${COLS.map((c, i) => `<th data-i="${i}">${c[0]}${i === sortBy ? (asc ? " ▲" : " ▼") : ""}</th>`).join("")}</tr>
+    ${rows.map(r => `<tr>${COLS.map((c, i) => `<td>${fmt(i, c[1](r))}</td>`).join("")}</tr>`).join("")}
+    <tr class="muted"><td><i>shipped annotator</i></td>${s.long.map(pct).map(v => `<td>${v}</td>`).join("")}
+    ${s.short.map(pct).map(v => `<td>${v}</td>`).join("")}<td colspan="5">short on ${s.n_short} docs</td></tr></table>
+    ${res.missing.length ? `<p>Not ranked: ${res.missing.map(esc).join(", ")}</p>` : ""}`;
+  for (const th of document.querySelectorAll("#results th")) th.onclick = () => {
+    const i = +th.dataset.i; asc = i === sortBy ? !asc : i === 0; sortBy = i; drawResults();
+  };
+}
+
+// ---------------------------------------------------------------- document list
+async function loadList(append) {
+  if (!append) { state.offset = 0; $("#list").innerHTML = ""; }
+  const p = new URLSearchParams({source: $("#f-source").value, set: $("#f-set").value, q: $("#f-q").value, offset: state.offset, limit: 51});
+  const docs = await get("/api/docs?" + p);
+  state.offset += Math.min(docs.length, 50);
+  for (const d of docs.slice(0, 50)) {
+    const el = document.createElement("div");
+    el.textContent = `${d.id} · ${d.title}`; el.title = d.set || ""; el.dataset.id = d.id;
+    el.onclick = () => openDoc(d.id);
+    $("#list").append(el);
+  }
+  $("#more").hidden = docs.length <= 50;
+}
+$("#f-source").onchange = () => { $("#random").disabled = !$("#f-source").value; loadList(false); };
+$("#f-set").onchange = () => loadList(false);
+$("#f-q").onkeydown = e => { if (e.key === "Enter") loadList(false); };
+$("#more").onclick = () => loadList(true);
+$("#random").onclick = async () => {
+  openDoc((await get("/api/random?source=" + encodeURIComponent($("#f-source").value))).id);
+};
+
+// ---------------------------------------------------------------- one document
+let opening = 0;
+async function openDoc(id) {
+  const mine = ++opening;  // two quick clicks: only the last one's answer is shown, whichever arrives first
+  let doc;
+  try { doc = await get("/api/doc?" + new URLSearchParams({id, ref: state.ref})); }
+  catch (e) {
+    if (mine === opening) { state.doc = null; $("#doc").innerHTML = `<p class="np">Could not open ${esc(id)}: ${esc(e.message)}</p>`; }
+    return;
+  }
+  if (mine !== opening) return;
+  if (state.doc?.id !== doc.id) state.edit = null;  // an unsaved edit belongs to the document it was started on
+  state.doc = doc;
+  if (shown && state.doc.ref && state.doc.ref !== lastRef) shown.add(state.doc.ref);
+  lastRef = state.doc.ref || lastRef;
+  if (location.hash.slice(1) !== encodeURIComponent(id)) location.hash = encodeURIComponent(id);
+  for (const el of document.querySelectorAll("#list div")) el.classList.toggle("on", el.dataset.id === id);
+  drawDoc();
+}
+
+function highlighted(text, col) {
+  // Values sit at their offsets; overlapping ones keep the first.
+  const spans = col ? col.rows.map((r, i) => [r[4], r[4] + r[2].length, i]).filter(s => s[0] !== null).sort((a, b) => a[0] - b[0]) : [];
+  let out = "", at = 0;
+  for (const [a, b, i] of spans) {
+    if (a < at) continue;
+    const st = (col.status[i] || "").startsWith("found") ? "match" : col.status[i] || "";
+    out += esc(text.slice(at, a)) + `<mark id="m${i}" class="${st}">${esc(text.slice(a, b))}</mark>`;
+    at = b;
+  }
+  return out + esc(text.slice(at));
+}
+
+function drawDoc() {
+  const d = state.doc, order = c => c.source === d.ref ? -1 : c.kind === "candidate" ? (ranks[c.source] ?? 50) : 40;
+  const cols = d.columns.slice().sort((a, b) => order(a) - order(b) || a.source.localeCompare(b.source));
+  if (shown === null) shown = new Set(cols.slice(0, 4).map(c => c.source));
+  if (!cols.some(c => c.source === state.hl)) state.hl = (cols.find(c => c.source !== d.ref) || {}).source || "";
+  const refs = cols.filter(c => c.kind === "reference");
+  $("#doc").innerHTML = `<h2 style="margin:0">${esc(d.id)} <span class="muted">${esc(d.set || "")}</span></h2>
+    <p>Reference ${refs.length > 1 ? `<select id="ref">${refs.map(c => `<option${c.source === d.ref ? " selected" : ""}>${esc(c.source)}</option>`).join("")}</select>`
+      : refs.length ? `<b>${esc(d.ref)}</b>` : "<b>none</b> (no reference annotations for this document)"}
+    Highlight <select id="hl">${cols.map(c => `<option${c.source === state.hl ? " selected" : ""}>${esc(c.source)}</option>`).join("")}</select>
+    <span class="muted">green = matches the reference, orange = not in it; red row = reference fact nobody found</span></p>
+    <div id="text">${highlighted(d.text, cols.find(c => c.source === state.hl))}</div>
+    <p id="pick">${cols.map(c => `<label><input type="checkbox" value="${esc(c.source)}"${shown.has(c.source) ? " checked" : ""}> ${esc(c.source)}</label>`).join("")}</p>
+    <div id="cols">${cols.filter(c => shown.has(c.source)).map(column).join("")}</div>`;
+  if ($("#ref")) $("#ref").onchange = e => { state.ref = e.target.value; openDoc(d.id); };
+  $("#hl").onchange = e => { state.hl = e.target.value; drawDoc(); };
+  for (const cb of document.querySelectorAll("#pick input")) cb.onchange = () => { cb.checked ? shown.add(cb.value) : shown.delete(cb.value); drawDoc(); };
+  for (const b of document.querySelectorAll(".row button.mk")) b.onclick = () => mark(b.dataset.s, +b.dataset.r, b.dataset.ok === "1");
+  for (const b of document.querySelectorAll("button[data-act]")) b.onclick = () => act(b.dataset.act, b.dataset.s, +b.dataset.r);
+  for (const el of document.querySelectorAll(".ed input")) {
+    el.oninput = () => state.edit.vals[+el.dataset.f] = el.value;
+    el.onkeydown = e => { if (e.key === "Enter") act("save"); if (e.key === "Escape") act("cancel"); };
+  }
+  if (state.edit && state.edit.focus) { state.edit.focus = false; const f = $(".ed input"); if (f) f.focus(); }
+  for (const r of document.querySelectorAll(".row")) r.onmouseenter = () => {
+    if (r.dataset.s !== state.hl) return;
+    for (const m of document.querySelectorAll("mark.flash")) m.classList.remove("flash");
+    const m = $("#m" + r.dataset.r); if (m) { m.classList.add("flash"); m.scrollIntoView({block: "nearest"}); }
+  };
+}
+
+function column(c) {
+  const sc = c.score ? ` · P ${pct(c.score[0])} R ${pct(c.score[1])} F1 ${pct(c.score[2])}` : "";
+  const isref = c.source === state.doc.ref;
+  const gold = c.kind === "gold", ed = state.edit && state.edit.s === c.source ? state.edit : null;
+  return `<div class="col${isref ? " ref" : ""}"><h3>${esc(c.source)} <span class="muted">${c.rows.length} lookups${sc}${c.note ? " · " + esc(c.note) : ""}${gold ? " · editable" : ""}</span>${
+      gold && c.edited ? `<button class="revert" data-act="revert" data-s="${esc(c.source)}" data-r="-1" title="Undo every edit to this document">revert to Claude's original</button>` : ""}</h3>
+    ${c.rows.map((r, i) => {
+      if (ed && ed.r === i) return editor(ed);
+      const st = c.status[i] || "", cls = st.startsWith("found by 0") ? "missed" : st.startsWith("found") ? "match" : st;
+      const ok = c.marks[i];
+      return `<div class="row ${cls}" data-s="${esc(c.source)}" data-r="${i}"><div>${esc(r[0])} · ${esc(r[1])} → <span class="v">${esc(r[2])}</span>
+        ${r[4] === null ? '<span class="np">not placeable</span>' : ""}${st.startsWith("found") ? `<span class="muted"> ${st}</span>` : ""}</div>
+        <div><button data-s="${esc(c.source)}" data-r="${i}" data-ok="1" class="mk${ok === 1 ? " on" : ""}" title="correct">✓</button><button
+          data-s="${esc(c.source)}" data-r="${i}" data-ok="0" class="mk${ok === 0 ? " on" : ""}" title="wrong">✗</button>${gold ? `<button
+          data-act="edit" data-s="${esc(c.source)}" data-r="${i}" title="edit this mapping">✎</button><button
+          data-act="del" data-s="${esc(c.source)}" data-r="${i}" title="delete this mapping">🗑</button>` : ""}</div></div>`;
+    }).join("")}${gold ? (ed && ed.r === -1 ? editor(ed) : `<button class="add" data-act="add" data-s="${esc(c.source)}" data-r="-1">+ add mapping</button>`) : ""}</div>`;
+}
+
+// ---------------------------------------------------------------- editing the gold master
+const FIELDS = ["entity", "relationship", "value", "quote (4 to 10 words from the passage, containing the value)"];
+function editor(ed) {
+  return `<div class="ed">${FIELDS.map((f, k) => `<label>${f}<input data-f="${k}" value="${esc(ed.vals[k])}"></label>`).join("")}
+    <button data-act="save" data-s="${esc(ed.s)}" data-r="${ed.r}">Save</button> <button data-act="cancel" data-s="${esc(ed.s)}" data-r="${ed.r}">Cancel</button>
+    ${ed.err ? `<span class="np">${esc(ed.err)}</span>` : ""}</div>`;
+}
+
+async function act(what, source, row) {
+  const ed = state.edit, s = what === "save" || what === "cancel" ? ed.s : source;
+  const col = state.doc.columns.find(c => c.source === s);
+  if (what === "cancel") { state.edit = null; return drawDoc(); }
+  // any other action re-renders from the server's copy, which would drop the unsaved mapping
+  if (ed && what !== "save" && !confirm("Discard the mapping you are editing?")) return;
+  if (what === "edit") { const r = col.rows[row]; state.edit = {s, r: row, vals: r.slice(0, 4), focus: true}; return drawDoc(); }
+  if (what === "add") { state.edit = {s, r: -1, vals: ["", "", "", ""], focus: true}; return drawDoc(); }
+  const rows = col.rows.map((r, i) => ({e: r[0], r: r[1], v: r[2], quote: r[3], ok: col.marks[i] ?? null}));
+  let url = "/api/rows", body = {source: s, doc_id: state.doc.id, ref: state.ref, rows};
+  if (what === "del") {
+    if (!confirm(`Delete "${rows[row].e} · ${rows[row].r} → ${rows[row].v}"?`)) return;
+    rows.splice(row, 1);
+  } else if (what === "save") {
+    const [e, r, v, quote] = ed.vals, nu = {e, r, v, quote, ok: null};  // a changed mapping loses its old ✓/✗
+    if (ed.r === -1) rows.push(nu); else rows[ed.r] = nu;
+  } else if (what === "revert") {
+    if (!confirm("Undo every edit to this document and restore Claude's original mappings?")) return;
+    url = "/api/revert"; body = {source: s, doc_id: state.doc.id, ref: state.ref};
+  }
+  const res = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  if (!res.ok) {
+    let msg = await res.text(); try { msg = JSON.parse(msg).detail || msg; } catch {}
+    if (what === "save") { ed.err = "Not saved: " + msg; return drawDoc(); }
+    return alert("Not saved: " + msg);
+  }
+  state.doc = await res.json(); state.edit = null; drawDoc();
+}
+
+async function mark(source, row, ok) {
+  const col = state.doc.columns.find(c => c.source === source);
+  const next = col.marks[row] === +ok ? null : ok;  // clicking the same mark again clears it
+  const r = await fetch("/api/verdict", {method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({source, doc_id: state.doc.id, row, ok: next})});
+  if (!r.ok) return alert("Mark not saved: " + await r.text());
+  if (next === null) delete col.marks[row]; else col.marks[row] = +next;
+  drawDoc();
+}
+
+// ---------------------------------------------------------------- start
+(async () => {
+  res = await get("/api/results");
+  res.rows.forEach((r, i) => ranks[r.model] = i);
+  drawResults();
+  for (const s of await get("/api/sources")) $("#f-source").add(new Option(`${s.name} (${s.kind}, ${s.n})`, s.name));
+  for (const s of ["short", "band0", "band1", "band2", "band3"]) $("#f-set").add(new Option(s, s));
+  loadList(false);
+  if (location.hash) { $("#t-docs").click(); openDoc(decodeURIComponent(location.hash.slice(1))); }
+  addEventListener("hashchange", () => { const id = decodeURIComponent(location.hash.slice(1)); if (id && id !== state.doc?.id) { $("#t-docs").click(); openDoc(id); } });
+})();
+</script>
+</body>
+</html>

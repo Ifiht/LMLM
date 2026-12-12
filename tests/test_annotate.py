@@ -124,3 +124,21 @@ def test_compare_skips_dropped_docs(tmp_path, monkeypatch, capsys):
     compare_annotations.compare("a", "b")
     out = capsys.readouterr().out
     assert "(2 docs; 1 dropped in either run)" in out and "identical outputs:   50.0%" in out
+
+
+def test_enwiki_loader_keeps_subset_in_file_order(tmp_path, monkeypatch):
+    import pytest
+    from lmlm.annotate import dataloader
+    rows = [{"id": "7_chunk0", "text": "Ada was a mathematician."}, {"id": "7_chunk1", "text": "She wrote notes."},
+            {"id": "9_chunk0", "text": "Babbage designed engines."}]
+    path = tmp_path / "enwiki.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    monkeypatch.setattr(dataloader, "ENWIKI_PATH", str(path))
+
+    # called as annotate.py calls it; the subset's own order does not matter
+    assert dataloader.prepare_data("enwiki", dataset_split="train", subset_ids=["9_chunk0", "7_chunk0"]) == (
+        ["Ada was a mathematician.", "Babbage designed engines."], ["7_chunk0", "9_chunk0"])
+    assert dataloader.prepare_data("enwiki", subset_ids=None)[1] == ["7_chunk0", "7_chunk1", "9_chunk0"]
+    assert dataloader.prepare_data("enwiki", subset_ids=[]) == ([], [])  # empty subset: nothing, not everything
+    with pytest.raises(ValueError, match="1 subset ids"):
+        dataloader.prepare_data("enwiki", subset_ids=["7_chunk0", "8_chunk0"])

@@ -1,7 +1,12 @@
 """Core data preparation functions for LMLM training."""
+import json
+import os
 from datasets import load_dataset
 from .utils import add_shared_context_ids
+from lmlm.constants import DATA_DIR
 from typing import List, Tuple, Callable, Dict
+
+ENWIKI_PATH = os.path.join(DATA_DIR, "raw", "enwiki-20261101.jsonl")  # sources/wiki_to_jsonl.py
 
 # Global registry for dataset loaders
 _DATASET_REGISTRY: Dict[str, Callable] = {}
@@ -61,6 +66,27 @@ def prepare_dwiki(split: str = "train", subset_ids: List[str] = None, **kwargs) 
         dataset = dataset.filter(lambda ex: ex["id"] in set(subset_ids))
     texts = [ex["text"] for ex in dataset]
     ids = [ex["id"] for ex in dataset]
+    return texts, ids
+
+
+@register_dataset("enwiki")
+def prepare_enwiki(subset_ids: List[str] = None, **kwargs) -> Tuple[List[str], List[str]]:
+    """Chunks of rendered English Wikipedia (sources/wiki_to_jsonl.py) as (texts, ids), in file order.
+
+    subset_ids: chunk ids ("<page_id>_chunk<n>") to keep; every one must exist in the file.
+    The file has no splits; dataset_split is ignored.
+    """
+    keep = None if subset_ids is None else set(subset_ids)
+    texts, ids = [], []
+    with open(ENWIKI_PATH) as f:
+        for line in f:
+            ex = json.loads(line)
+            if keep is None or ex["id"] in keep:
+                texts.append(ex["text"])
+                ids.append(ex["id"])
+    if keep is not None and len(ids) != len(keep):
+        missing = sorted(keep - set(ids))
+        raise ValueError(f"{len(missing)} subset ids are not in {ENWIKI_PATH}, e.g. {missing[:3]}")
     return texts, ids
 
 
